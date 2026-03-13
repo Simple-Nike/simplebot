@@ -1,0 +1,747 @@
+# ================= INSTALL INSTRUCTIONS & STRUCTURE =================
+
+"""
+Инструкция по запуску:
+
+1. Клонируйте репозиторий/скопируйте файлы проекта.
+
+2. Установите зависимости:
+    pip install -r requirements.txt
+
+3. Убедитесь, что в файле config.py заполнены данные:
+    - BOT_TOKEN
+    - ADMIN_ID
+    - CHANNEL_ID
+    - CHANNEL_LINK
+
+4. Запустите бот:
+    python bot.py
+
+Структура проекта:
+.
+├── bot.py
+├── config.py
+├── database.py
+├── keyboards.py
+├── handlers/
+│   ├── user.py
+│   ├── admin.py
+│   └── calendar_utils.py
+├── requirements.txt
+
+"""
+
+# ================== requirements.txt ==================
+# Содержимое requirements.txt:
+"""
+aiogram==3.4.1
+aiosqlite==0.19.0
+APScheduler==3.10.4
+"""
+
+# ================== config.py ==================
+# Пример конфига
+# Сохранить как config.py
+
+BOT_TOKEN = "YOUR_BOT_TOKEN"
+ADMIN_ID = 123456789  # Telegram user id
+CHANNEL_ID = -1001234567890  # ID канала (с минусом)
+CHANNEL_LINK = "https://t.me/your_channel"  # Ссылка на канал
+
+# ================== database.py ==================
+import aiosqlite
+import asyncio
+
+DB_PATH = "database.db"
+
+async def init_db():
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+        CREATE TABLE IF NOT EXISTS slots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            date TEXT NOT NULL,
+            time TEXT NOT NULL,
+            available INTEGER NOT NULL DEFAULT 1
+        )""")
+        await db.execute("""
+        CREATE TABLE IF NOT EXISTS bookings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            user_name TEXT,
+            phone TEXT,
+            date TEXT,
+            time TEXT,
+            notify_job_id TEXT
+        )""")
+        await db.execute("""
+        CREATE TABLE IF NOT EXISTS notifications (
+            booking_id INTEGER,
+            job_id TEXT,
+            PRIMARY KEY (booking_id)
+        )""")
+        await db.commit()
+
+async def get_available_dates():
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute("""
+        SELECT DISTINCT date FROM slots WHERE available=1
+        """)
+        return [row[0] for row in await cursor.fetchall()]
+
+async def get_available_times(date):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute("""
+        SELECT time FROM slots WHERE available=1 AND date=?
+        """, (date,))
+        return [row[0] for row in await cursor.fetchall()]
+
+async def get_booking_by_user(user_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute("""
+        SELECT * FROM bookings WHERE user_id=?
+        """, (user_id,))
+        return await cursor.fetchone()
+
+async def create_booking(user_id, user_name, phone, date, time, job_id=None):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+        INSERT INTO bookings (user_id, user_name, phone, date, time, notify_job_id)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """, (user_id, user_name, phone, date, time, job_id))
+        await db.execute("""
+        UPDATE slots SET available=0 WHERE date=? AND time=?
+        """, (date, time))
+        await db.commit()
+
+async def cancel_booking(user_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute("SELECT date, time FROM bookings WHERE user_id=?", (user_id,))
+        row = await cursor.fetchone()
+        if row:
+            date, time = row
+            await db.execute("DELETE FROM bookings WHERE user_id=?", (user_id,))
+            await db.execute("UPDATE slots SET available=1 WHERE date=? AND time=?", (date, time))
+            await db.commit()
+            return date, time
+        return None, None
+
+async def get_bookings_on_date(date):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute("""
+        SELECT user_name, phone, time FROM bookings WHERE date=?
+        ORDER BY time
+        """, (date,))
+        return await cursor.fetchall()
+
+async def admin_add_slot(date, time):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+        INSERT INTO slots (date, time, available)
+        VALUES (?, ?, 1)
+        """, (date, time))
+        await db.commit()
+
+async def admin_remove_slot(date, time):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+        DELETE FROM slots WHERE date=? AND time=?
+        """, (date, time))
+        await db.commit()
+
+async def admin_close_day(date):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+        UPDATE slots SET available=0 WHERE date=?
+        """, (date,))
+        await db.commit()
+
+async def admin_bookings(date):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute("""
+        SELECT user_id, user_name, phone, time FROM bookings WHERE date=?
+        """, (date,))
+        return await cursor.fetchall()
+
+async def admin_delete_booking(user_id, date):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+        DELETE FROM bookings WHERE user_id=? AND date=?
+        """, (user_id, date))
+        await db.commit()
+
+async def get_all_upcoming_bookings():
+    """Для восстановления задач напоминания"""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute("""
+        SELECT id, user_id, date, time FROM bookings
+        """)
+        return await cursor.fetchall()
+
+# ================== keyboards.py ==================
+from aiogram.types import (
+    InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton
+)
+import datetime
+
+def main_menu_kb():
+    kb = [
+        [InlineKeyboardButton(text="Записаться", callback_data="book")],
+        [InlineKeyboardButton(text="Прайсы", callback_data="prices"),
+         InlineKeyboardButton(text="Портфолио", callback_data="portfolio")],
+        [InlineKeyboardButton(text="Моя запись", callback_data="my_booking")]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=kb)
+
+def prices_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")]
+    ])
+
+def subscribe_kb(channel_link):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton("Подписаться", url=channel_link)],
+        [InlineKeyboardButton("Проверить подписку", callback_data="check_sub")]
+    ])
+
+def portfolio_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton("Смотреть портфолио", url="https://ru.pinterest.com/crystalwithluv/_created/")]
+    ])
+
+# Календарь
+def calendar_kb(dates: list, month: int, year: int):
+    buttons = []
+    for date in dates:
+        d = int(date[-2:])
+        buttons.append([InlineKeyboardButton(text=str(d), callback_data=f"cal_{date}")])
+    buttons.append([InlineKeyboardButton("⬅️ Назад", callback_data="menu")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+def time_kb(times: list):
+    btns = [InlineKeyboardButton(text=t, callback_data=f"time_{t}") for t in times]
+    rows = [[btn] for btn in btns]
+    rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+def confirm_booking_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton("Подтвердить", callback_data="confirm_booking")],
+        [InlineKeyboardButton("Отмена", callback_data="cancel_booking")]
+    ])
+
+def cancel_booking_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton("Отменить запись", callback_data="cancel_booking")]
+    ])
+
+def admin_menu_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton("➕ Добавить рабочий день", callback_data="admin_add_day")],
+        [InlineKeyboardButton("➕/➖ Слоты", callback_data="admin_manage_slots")],
+        [InlineKeyboardButton("❌ Закрыть день", callback_data="admin_close_day")],
+        [InlineKeyboardButton("❌ Отменить запись клиента", callback_data="admin_cancel_booking")],
+        [InlineKeyboardButton("📋 Расписание", callback_data="admin_view_schedule")],
+        [InlineKeyboardButton("⬅️ В меню", callback_data="menu")]
+    ])
+
+# ================== handlers/user.py ==================
+
+import datetime
+from aiogram import types, Router, F
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import Message
+from config import CHANNEL_ID, CHANNEL_LINK, ADMIN_ID
+from database import (
+    get_available_dates, get_available_times, get_booking_by_user,
+    create_booking, cancel_booking, get_bookings_on_date,
+)
+from keyboards import (
+    main_menu_kb, calendar_kb, time_kb, confirm_booking_kb, prices_kb, subscribe_kb, portfolio_kb, cancel_booking_kb
+)
+from aiogram.client.session.middlewares.request_logging import SimpleRequestLogger
+
+user_router = Router()
+
+# FSM
+class BookingFSM(StatesGroup):
+    choosing_date = State()
+    choosing_time = State()
+    entering_name = State()
+    entering_phone = State()
+    confirm_booking = State()
+
+# Проверка подписки
+async def check_subscription(user_id, bot):
+    try:
+        member = await bot.get_chat_member(CHANNEL_ID, user_id)
+        return member.status in ("member", "creator", "administrator")
+    except Exception:
+        return False
+
+@user_router.message(F.text == "/start")
+async def cmd_start(msg: Message, state: FSMContext):
+    from bot import bot
+    if not await check_subscription(msg.from_user.id, bot):
+        await msg.answer(
+            "Для записи необходимо подписаться на канал",
+            reply_markup=subscribe_kb(CHANNEL_LINK))
+        return
+    await msg.answer(
+        "👋 Добро пожаловать!\nВыберите действие:",
+        reply_markup=main_menu_kb())
+
+@user_router.callback_query(F.data == "menu")
+async def cb_menu(call: types.CallbackQuery, state: FSMContext):
+    await call.message.edit_text(
+        "🏠 Главное меню:",
+        reply_markup=main_menu_kb())
+    await state.clear()
+
+# Проверка подписки (по кнопке)
+@user_router.callback_query(F.data == "check_sub")
+async def cb_check_sub(call: types.CallbackQuery):
+    from bot import bot
+    if await check_subscription(call.from_user.id, bot):
+        await call.message.edit_text(
+            "Спасибо за подписку. Теперь вы можете записаться 🙂",
+            reply_markup=main_menu_kb())
+    else:
+        await call.message.edit_text(
+            "Для записи необходимо подписаться на канал",
+            reply_markup=subscribe_kb(CHANNEL_LINK))
+
+# Кнопка Прайсы
+@user_router.callback_query(F.data == "prices")
+async def cb_prices(call: types.CallbackQuery):
+    await call.message.edit_text(
+        "<b>Прайс-лист:</b>\n\n"
+        "Френч — <b>1000₽</b>\n"
+        "Квадрат — <b>500₽</b>\n",
+        reply_markup=prices_kb(),
+        parse_mode="HTML"
+    )
+
+# Кнопка портфолио
+@user_router.callback_query(F.data == "portfolio")
+async def cb_portfolio(call: types.CallbackQuery):
+    await call.message.edit_text(
+        "💅 Портфолио работ:",
+        reply_markup=portfolio_kb()
+    )
+
+# Запись — начало
+@user_router.callback_query(F.data == "book")
+async def start_booking(cb: types.CallbackQuery, state: FSMContext):
+    from bot import bot
+    if not await check_subscription(cb.from_user.id, bot):
+        await cb.message.edit_text(
+            "Для записи необходимо подписаться на канал",
+            reply_markup=subscribe_kb(CHANNEL_LINK))
+        return
+    # Проверка: нет ли открытой записи
+    booking = await get_booking_by_user(cb.from_user.id)
+    if booking:
+        await cb.message.edit_text(
+            "У вас уже есть активная запись!\n"
+            f"<b>Дата:</b> {booking[4]}\n<b>Время:</b> {booking[5]}\n",
+            reply_markup=cancel_booking_kb(),
+            parse_mode="HTML"
+        )
+        return
+    # Получаем доступные даты
+    dates = await get_available_dates()
+    if not dates:
+        await cb.message.edit_text(
+            "На ближайший месяц нет доступных дат для записи.",
+            reply_markup=main_menu_kb()
+        )
+        return
+    # Показать календарь
+    unique_dates = sorted(set(dates))
+    now = datetime.datetime.now()
+    month = now.month
+    year = now.year
+    await cb.message.edit_text(
+        "Выберите дату:",
+        reply_markup=calendar_kb(unique_dates, month, year)
+    )
+    await state.set_state(BookingFSM.choosing_date)
+
+@user_router.callback_query(F.data.startswith("cal_"))
+async def choose_date(cb: types.CallbackQuery, state: FSMContext):
+    date = cb.data[len("cal_"):]
+    await state.update_data(date=date)
+    times = await get_available_times(date)
+    if not times:
+        await cb.message.edit_text(
+            "Нет свободного времени на эту дату. Выберите другую.",
+            reply_markup=main_menu_kb()
+        )
+        return await state.clear()
+    await cb.message.edit_text(
+        f"Выберите время на <b>{date}</b>:",
+        reply_markup=time_kb(times),
+        parse_mode="HTML"
+    )
+    await state.set_state(BookingFSM.choosing_time)
+
+@user_router.callback_query(F.data.startswith("time_"))
+async def choose_time(cb: types.CallbackQuery, state: FSMContext):
+    time = cb.data.split("_", 1)[1]
+    await state.update_data(time=time)
+    await cb.message.edit_text(
+        "Введите ваше имя:"
+    )
+    await state.set_state(BookingFSM.entering_name)
+
+@user_router.message(BookingFSM.entering_name)
+async def enter_name(msg: Message, state: FSMContext):
+    await state.update_data(name=msg.text)
+    await msg.answer("Введите номер телефона:")
+
+    await state.set_state(BookingFSM.entering_phone)
+
+@user_router.message(BookingFSM.entering_phone)
+async def enter_phone(msg: Message, state: FSMContext):
+    await state.update_data(phone=msg.text)
+    data = await state.get_data()
+    await msg.answer(
+        f"<b>Проверьте данные:</b>\n"
+        f"Дата: <b>{data['date']}</b>\n"
+        f"Время: <b>{data['time']}</b>\n"
+        f"Имя: <b>{data['name']}</b>\n"
+        f"Телефон: <b>{data['phone']}</b>\n",
+        reply_markup=confirm_booking_kb(),
+        parse_mode="HTML"
+    )
+    await state.set_state(BookingFSM.confirm_booking)
+
+@user_router.callback_query(F.data == "confirm_booking")
+async def confirm_booking_cb(cb: types.CallbackQuery, state: FSMContext):
+    from bot import bot, scheduler
+    data = await state.get_data()
+    user_id = cb.from_user.id
+    booking = await get_booking_by_user(user_id)
+    if booking:
+        await cb.answer("У вас уже есть запись.", show_alert=True)
+        return
+    # Проверяем что слот ДЕЙСТВИТЕЛЬНО СВОБОДЕН
+    times = await get_available_times(data["date"])
+    if data['time'] not in times:
+        await cb.message.edit_text("Время уже занято. Запишитесь снова.", reply_markup=main_menu_kb())
+        return await state.clear()
+    # Создание записи
+    await create_booking(user_id, data["name"], data["phone"], data["date"], data["time"])
+    # Получить id записи для работы с scheduler
+    bookings = await get_booking_by_user(user_id)
+    booking_id = bookings[0]
+
+    booking_dt = datetime.datetime.strptime(f"{data['date']} {data['time']}", "%Y-%m-%d %H:%M")
+    td = booking_dt - datetime.datetime.now()
+    job_id = None
+    # Планируем уведомление за 24 часа
+    if td.total_seconds()>60:
+        if td.total_seconds() > 24*3600:
+            send_time = booking_dt - datetime.timedelta(days=1)
+            job_id = f"notif_{booking_id}"
+            scheduler.add_job(
+                notify_user_task,
+                trigger='date',
+                run_date=send_time,
+                args=[user_id, data["date"], data["time"]],
+                id=job_id,
+                replace_existing=True,
+                misfire_grace_time=60*60
+            )
+    # Сохраняем job_id в базу
+    async with aiosqlite.connect("database.db") as db:
+        await db.execute("UPDATE bookings SET notify_job_id=? WHERE id=?", (job_id, booking_id))
+        await db.commit()
+    # Сообщение клиенту
+    await cb.message.edit_text(
+        "<b>Вы успешно записались!</b>\n"
+        f"Дата: <b>{data['date']}</b>\n"
+        f"Время: <b>{data['time']}</b>",
+        parse_mode="HTML",
+        reply_markup=main_menu_kb()
+    )
+    # Отправка админу
+    await bot.send_message(
+        ADMIN_ID,
+        f"❗ Новая запись\nДата: <b>{data['date']}</b>\nВремя: <b>{data['time']}</b>\n"
+        f"Имя: <b>{data['name']}</b>\nТелефон: <b>{data['phone']}</b>",
+        parse_mode="HTML"
+    )
+    # Отправка в канал
+    await bot.send_message(
+        CHANNEL_ID,
+        f"Запись:\nДата: <b>{data['date']}</b>\nВремя: <b>{data['time']}</b>\nИмя: <b>{data['name']}</b>",
+        parse_mode="HTML"
+    )
+    await state.clear()
+
+async def notify_user_task(user_id, date, time):
+    from bot import bot
+    await bot.send_message(
+        user_id,
+        f"🔔 <b>Напоминаем, что вы записаны на наращивание ресниц завтра в {time}.\nЖдём вас ❤️</b>",
+        parse_mode="HTML"
+    )
+
+@user_router.callback_query(F.data == "cancel_booking")
+async def cb_cancel_booking(cb: types.CallbackQuery, state: FSMContext):
+    from bot import bot, scheduler
+    # Удаляем букинг пользователя
+    booking = await get_booking_by_user(cb.from_user.id)
+    if not booking:
+        await cb.message.edit_text(
+            "У вас нет записи!",
+            reply_markup=main_menu_kb()
+        )
+        return
+    job_id = booking[6]
+    if job_id:
+        try:
+            scheduler.remove_job(job_id)
+        except:
+            pass
+    date, time = await cancel_booking(cb.from_user.id)
+    if not date:
+        await cb.message.edit_text("Ошибка отмены.", reply_markup=main_menu_kb())
+        return
+    await cb.message.edit_text("Запись отменена.", reply_markup=main_menu_kb())
+
+# Моя запись
+@user_router.callback_query(F.data == "my_booking")
+async def cb_my_booking(cb: types.CallbackQuery, state: FSMContext):
+    booking = await get_booking_by_user(cb.from_user.id)
+    if not booking:
+        await cb.message.edit_text("У вас нет записи.", reply_markup=main_menu_kb())
+        return
+    await cb.message.edit_text(
+        f"Ваша запись:\nДата: <b>{booking[4]}</b>\nВремя: <b>{booking[5]}</b>",
+        parse_mode="HTML",
+        reply_markup=cancel_booking_kb()
+    )
+
+# ================== handlers/admin.py ==================
+import datetime
+from aiogram import types, Router, F
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from config import ADMIN_ID
+from database import (
+    admin_add_slot, admin_remove_slot, admin_close_day,
+    get_available_dates, get_available_times, get_bookings_on_date,
+    admin_bookings, admin_delete_booking,
+)
+from keyboards import admin_menu_kb, calendar_kb, time_kb
+admin_router = Router()
+
+class AdminFSM(StatesGroup):
+    adding_day = State()
+    add_slot_date = State()
+    add_slot_time = State()
+    remove_slot_date = State()
+    remove_slot_time = State()
+    close_day_date = State()
+    cancel_booking_date = State()
+    cancel_booking_user = State()
+    view_schedule_date = State()
+
+async def is_admin(user_id):
+    return user_id == ADMIN_ID
+
+@admin_router.message(F.text == "/admin")
+async def admin_panel(msg: types.Message, state: FSMContext):
+    if not await is_admin(msg.from_user.id):
+        return
+    await msg.answer("Админ-панель:", reply_markup=admin_menu_kb())
+
+@admin_router.callback_query(F.data == "admin_add_day")
+async def admin_add_day_cb(cb: types.CallbackQuery, state: FSMContext):
+    if not await is_admin(cb.from_user.id):
+        return
+    await cb.message.edit_text("Введите дату (ГГГГ-ММ-ДД):")
+    await state.set_state(AdminFSM.adding_day)
+
+@admin_router.message(AdminFSM.adding_day)
+async def admin_add_day_receive(msg: types.Message, state: FSMContext):
+    try:
+        dt = datetime.datetime.strptime(msg.text, "%Y-%m-%d")
+        for t in ("09:00", "12:00", "15:00", "18:00"):
+            await admin_add_slot(msg.text, t)
+        await msg.answer("Рабочий день добавлен.", reply_markup=admin_menu_kb())
+        await state.clear()
+    except Exception:
+        await msg.answer("Неверный формат даты. Попробуйте снова.")
+
+@admin_router.callback_query(F.data == "admin_manage_slots")
+async def admin_manage_slots_cb(cb: types.CallbackQuery, state: FSMContext):
+    if not await is_admin(cb.from_user.id):
+        return
+    dates = await get_available_dates()
+    await cb.message.edit_text(
+        f"Выберите дату для управления слотами:",
+        reply_markup=calendar_kb(dates, 0, 0)
+    )
+    await state.set_state(AdminFSM.add_slot_date)
+
+@admin_router.callback_query(AdminFSM.add_slot_date, F.data.startswith("cal_"))
+async def admin_manage_date_select(cb: types.CallbackQuery, state: FSMContext):
+    date = cb.data[4:]
+    await state.update_data(date=date)
+    times = await get_available_times(date)
+    # Даем выбор добавить или удалить слот
+    kb = [
+        [types.InlineKeyboardButton(f"➕ Добавить слот", callback_data=f"admin_addslot_{date}")],
+    ]
+    if times:
+        for t in times:
+            kb.append([types.InlineKeyboardButton(f"➖ {t}", callback_data=f"admin_delslot_{date}_{t}")])
+    kb.append([types.InlineKeyboardButton("⬅️ Назад", callback_data="admin_menu")])
+    await cb.message.edit_text(f"Управление слотами на <b>{date}</b>:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb), parse_mode="HTML")
+
+@admin_router.callback_query(F.data.startswith("admin_addslot_"))
+async def admin_addslot_prompt(cb: types.CallbackQuery, state: FSMContext):
+    date = cb.data[len("admin_addslot_"):]
+    await state.update_data(date=date)
+    await cb.message.edit_text("Введите время в формате ЧЧ:ММ (например 09:00):")
+    await state.set_state(AdminFSM.add_slot_time)
+
+@admin_router.message(AdminFSM.add_slot_time)
+async def admin_addslot_execute(msg: types.Message, state: FSMContext):
+    data = await state.get_data()
+    time = msg.text
+    date = data["date"]
+    await admin_add_slot(date, time)
+    await msg.answer(f"Слот {date} {time} добавлен.", reply_markup=admin_menu_kb())
+    await state.clear()
+
+@admin_router.callback_query(F.data.startswith("admin_delslot_"))
+async def admin_delslot_cb(cb: types.CallbackQuery, state: FSMContext):
+    _, date, time = cb.data.split("_", 2)
+    await admin_remove_slot(date, time)
+    await cb.message.edit_text(f"Слот {date} {time} удален.", reply_markup=admin_menu_kb())
+    await state.clear()
+
+@admin_router.callback_query(F.data == "admin_close_day")
+async def admin_closeday_prompt(cb: types.CallbackQuery, state: FSMContext):
+    dates = await get_available_dates()
+    await cb.message.edit_text(
+        f"Выберите день для закрытия:",
+        reply_markup=calendar_kb(dates, 0, 0)
+    )
+    await state.set_state(AdminFSM.close_day_date)
+
+@admin_router.callback_query(AdminFSM.close_day_date, F.data.startswith("cal_"))
+async def admin_closeday_execute(cb: types.CallbackQuery, state: FSMContext):
+    date = cb.data[4:]
+    await admin_close_day(date)
+    await cb.message.edit_text(
+        f"День {date} закрыт для записи.",
+        reply_markup=admin_menu_kb()
+    )
+    await state.clear()
+
+@admin_router.callback_query(F.data == "admin_cancel_booking")
+async def admin_cancel_booking_prompt(cb: types.CallbackQuery, state: FSMContext):
+    dates = await get_available_dates()
+    await cb.message.edit_text("Выберите дату:", reply_markup=calendar_kb(dates, 0, 0))
+    await state.set_state(AdminFSM.cancel_booking_date)
+
+@admin_router.callback_query(AdminFSM.cancel_booking_date, F.data.startswith("cal_"))
+async def admin_cancel_booking_users(cb: types.CallbackQuery, state: FSMContext):
+    date = cb.data[len("cal_"):]
+    users = await admin_bookings(date)
+    if not users:
+        await cb.message.edit_text("На этот день нет записей.", reply_markup=admin_menu_kb())
+        return
+    kb = []
+    for (uid, uname, phone, time) in users:
+        kb.append([types.InlineKeyboardButton(f"{uname} {phone} {time}", callback_data=f"admin_deluser_{uid}_{date}")])
+    kb.append([types.InlineKeyboardButton("⬅️ Назад", callback_data="admin_menu")])
+    await cb.message.edit_text("Кого удалить?", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+
+@admin_router.callback_query(F.data.startswith("admin_deluser_"))
+async def admin_deluser(cb: types.CallbackQuery, state: FSMContext):
+    _, user_id, date = cb.data.split("_", 2)
+    await admin_delete_booking(int(user_id), date)
+    await cb.message.edit_text("Запись клиента отменена.", reply_markup=admin_menu_kb())
+    await state.clear()
+
+@admin_router.callback_query(F.data == "admin_view_schedule")
+async def admin_view_schedule_cb(cb: types.CallbackQuery, state: FSMContext):
+    dates = await get_available_dates()
+    await cb.message.edit_text("Выберите дату:", reply_markup=calendar_kb(dates, 0, 0))
+    await state.set_state(AdminFSM.view_schedule_date)
+
+@admin_router.callback_query(AdminFSM.view_schedule_date, F.data.startswith("cal_"))
+async def admin_schedule_for_date(cb: types.CallbackQuery, state: FSMContext):
+    date = cb.data[len("cal_"):]
+    bookings = await get_bookings_on_date(date)
+    if not bookings:
+        await cb.message.edit_text("Нет записей на этот день.", reply_markup=admin_menu_kb())
+        return
+    text = f"<b>Записи на {date}:</b>\n"
+    for uname, phone, time in bookings:
+        text += f"{time} — {uname} ({phone})\n"
+    await cb.message.edit_text(text, reply_markup=admin_menu_kb(), parse_mode="HTML")
+    await state.clear()
+
+# меню-назад
+@admin_router.callback_query(F.data == "admin_menu")
+async def admin_menu_cb(cb: types.CallbackQuery, state: FSMContext):
+    await cb.message.edit_text("Админ-панель:", reply_markup=admin_menu_kb())
+    await state.clear()
+
+# ================== bot.py ==================
+import asyncio
+from aiogram import Bot, Dispatcher
+from handlers.user import user_router
+from handlers.admin import admin_router
+import aiosqlite
+from database import init_db, get_all_upcoming_bookings
+from config import BOT_TOKEN
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+bot = Bot(BOT_TOKEN, parse_mode="HTML")
+dp = Dispatcher()
+scheduler = AsyncIOScheduler()
+
+async def startup():
+    await init_db()
+    # Восстановление задач напоминаний
+    bookings = await get_all_upcoming_bookings()
+    import datetime
+    for booking in bookings:
+        booking_id, user_id, date, time = booking
+        dt = datetime.datetime.strptime(f"{date} {time}", "%Y-%m-%d %H:%M")
+        td = dt - datetime.datetime.now()
+        if td.total_seconds() > 24*3600:
+            send_time = dt - datetime.timedelta(days=1)
+            job_id = f"notif_{booking_id}"
+            # Проверка, что задача не запланирована
+            if not scheduler.get_job(job_id):
+                # Функция отправки напоминания уже определена в user_handler
+                from handlers.user import notify_user_task
+                scheduler.add_job(
+                    notify_user_task,
+                    trigger='date',
+                    run_date=send_time,
+                    args=[user_id, date, time],
+                    id=job_id,
+                    replace_existing=True,
+                    misfire_grace_time=60*60
+                )
+    scheduler.start()
+
+async def main():
+    await startup()
+    dp.include_router(user_router)
+    dp.include_router(admin_router)
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
